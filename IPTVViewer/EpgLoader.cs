@@ -267,18 +267,8 @@ namespace IPTVViewer
                         if (string.IsNullOrWhiteSpace(id))
                             continue;
 
-                        var displayName = ElementText(line, "display-name");
-                        if (string.IsNullOrWhiteSpace(displayName))
-                            continue;
-
-                        var key = NormalizeName(displayName);
-                        if (key.Length == 0)
-                            continue;
-
-                        if (!displayNameToId.ContainsKey(key))
-                            displayNameToId[key] = id;
-                        if (wantedNames.Contains(key))
-                            AddIdVariants(wantedIds, id);
+                        foreach (var displayName in ElementTexts(line, "display-name"))
+                            RegisterDisplayName(displayNameToId, wantedNames, wantedIds, id, displayName);
                     }
                     else if (line.StartsWith("<programme ", StringComparison.Ordinal))
                     {
@@ -458,6 +448,51 @@ namespace IPTVViewer
             return end > start ? line.Substring(start, end - start) : null;
         }
 
+        private static void RegisterDisplayName(Dictionary<string, string> displayNameToId,
+            HashSet<string> wantedNames, HashSet<string> wantedIds, string id, string displayName)
+        {
+            if (string.IsNullOrWhiteSpace(displayName))
+                return;
+
+            var key = NormalizeName(displayName);
+            if (key.Length == 0)
+                return;
+
+            if (!displayNameToId.ContainsKey(key))
+                displayNameToId[key] = id;
+            if (wantedNames.Contains(key))
+                AddIdVariants(wantedIds, id);
+        }
+
+        private static IEnumerable<string> ElementTexts(string line, string tag)
+        {
+            var open = "<" + tag;
+            var close = "</" + tag + ">";
+            int pos = 0;
+            while (pos < line.Length)
+            {
+                int start = line.IndexOf(open, pos, StringComparison.Ordinal);
+                if (start < 0) yield break;
+
+                int afterName = start + open.Length;
+                if (afterName < line.Length && line[afterName] != '>' && !char.IsWhiteSpace(line[afterName]))
+                {
+                    pos = afterName;
+                    continue;
+                }
+
+                int gt = line.IndexOf('>', start);
+                if (gt < 0) yield break;
+
+                int end = line.IndexOf(close, gt + 1, StringComparison.Ordinal);
+                if (end < 0) yield break;
+
+                var text = line.Substring(gt + 1, end - gt - 1);
+                yield return System.Net.WebUtility.HtmlDecode(text);
+                pos = end + close.Length;
+            }
+        }
+
         private static string ElementText(string line, string tag)
         {
             var open = "<" + tag;
@@ -600,7 +635,7 @@ namespace IPTVViewer
                 using (var file = File.Create(tmp))
                 using (var w = new BinaryWriter(file))
                 {
-                    w.Write("IPTVEPG1");
+                    w.Write("IPTVEPG2");
                     w.Write(signature);
                     w.Write(DateTime.UtcNow.Ticks);
 
@@ -646,7 +681,7 @@ namespace IPTVViewer
                 using (var file = File.OpenRead(path))
                 using (var r = new BinaryReader(file))
                 {
-                    if (r.ReadString() != "IPTVEPG1") return null;
+                    if (r.ReadString() != "IPTVEPG2") return null;
                     if (r.ReadString() != signature) return null;
 
                     var created = new DateTime(r.ReadInt64(), DateTimeKind.Utc);
@@ -714,33 +749,23 @@ namespace IPTVViewer
                     if (string.IsNullOrWhiteSpace(id))
                         continue;
 
-                    string displayName = null;
                     if (!reader.IsEmptyElement)
                     {
                         using (var sub = reader.ReadSubtree())
                         {
-                            while (sub.Read())
+                            bool advance = true;
+                            while (advance || sub.Read())
                             {
+                                advance = true;
                                 if (sub.NodeType == XmlNodeType.Element && sub.Name == "display-name")
                                 {
-                                    displayName = sub.ReadElementContentAsString();
-                                    break;
+                                    var displayName = sub.ReadElementContentAsString();
+                                    RegisterDisplayName(displayNameToId, wantedNames, wantedIds, id, displayName);
+                                    advance = false;
                                 }
                             }
                         }
                     }
-
-                    if (string.IsNullOrWhiteSpace(displayName))
-                        continue;
-
-                    var key = NormalizeName(displayName);
-                    if (key.Length == 0)
-                        continue;
-
-                    if (!displayNameToId.ContainsKey(key))
-                        displayNameToId[key] = id;
-                    if (wantedNames.Contains(key))
-                        AddIdVariants(wantedIds, id);
                 }
                 else if (reader.Name == "programme")
                 {
@@ -799,6 +824,7 @@ namespace IPTVViewer
                 return "";
 
             var s = name.ToLowerInvariant();
+            s = Regex.Replace(s, @"\[[a-z]{2,3}\]", " ");
             s = Regex.Replace(s, @"\b(hd|fhd|uhd|4k|sd|hevc|h\.?264|h\.?265)\b", " ");
             s = Regex.Replace(s, @"[^0-9a-zа-яё]+", "");
             return s;
