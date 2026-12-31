@@ -49,8 +49,10 @@ namespace IPTVViewer
         private List<Channel> _allChannels = new List<Channel>();
         private EpgData _epg;
         private string _epgUrl;
+        private string _epgError;
         private bool _epgLoading;
         private int _epgRequest;
+        private const int EpgMaxAttempts = 3;
 
         private LibVLC _libVLC;
         private MediaPlayer _mediaPlayer;
@@ -1664,9 +1666,12 @@ namespace IPTVViewer
 
             if (_epg == null || _epg.IsEmpty)
             {
-                MessageBox.Show(this,
-                    "Телепрограмма для этого канала ещё не загружена.\n\n" +
-                    "Включите загрузку EPG в настройках и загрузите плейлист.",
+                string text = string.IsNullOrEmpty(_epgError)
+                    ? "Телепрограмма для этого канала ещё не загружена.\n\n" +
+                      "Включите загрузку EPG в настройках и загрузите плейлист."
+                    : "Телепрограмма не загружена.\n\nПричина: " + _epgError + ".\n\n" +
+                      "Проверьте подключение к интернету и переключите источник или перезапустите приложение.";
+                MessageBox.Show(this, text,
                     "Телепрограмма", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1715,6 +1720,11 @@ namespace IPTVViewer
             {
                 // у всех каналов с телепрограммой показываем текущую передачу
                 second = current.Title;
+                secondColor = (hover || selected) ? Theme.Accent : Theme.TextDim;
+            }
+            else if (_epgLoading && (_epg == null || _epg.IsEmpty))
+            {
+                second = "Загрузка телепрограммы…";
                 secondColor = (hover || selected) ? Theme.Accent : Theme.TextDim;
             }
 
@@ -1869,6 +1879,7 @@ namespace IPTVViewer
         {
             _allChannels = result.Channels;
             _epg = null;
+            _epgError = null;
             _epgLoading = false;
             _epgRequest++;
             _selectedGroup = "";
@@ -1899,7 +1910,12 @@ namespace IPTVViewer
                 }
                 else
                 {
-                    SetStatus("Готово. Каналов: " + _allChannels.Count);
+                    _epgError = _settings.EpgEnabled
+                        ? "в плейлисте не указан адрес EPG (url-tvg)"
+                        : null;
+                    SetStatus(_settings.EpgEnabled
+                        ? "Телепрограмма не загружена: " + _epgError
+                        : "Готово. Каналов: " + _allChannels.Count);
                 }
             }
             else
@@ -1955,8 +1971,10 @@ namespace IPTVViewer
                 return;
 
             _epgLoading = true;
+            _epgError = null;
             int request = ++_epgRequest;
             SetStatus("Загрузка телепрограммы…");
+            _lbChannels.Invalidate();
 
             Task.Run(async () =>
             {
@@ -2003,36 +2021,85 @@ namespace IPTVViewer
             });
         }
 
-        private void LoadEpgAsync(string epgUrl, List<Channel> channels)
+        private void LoadEpgAsync(string epgUrl, List<Channel> channels, int attempt = 1)
         {
             _epgLoading = true;
+            _epgError = null;
             int request = ++_epgRequest;
-            SetStatus("Загрузка телепрограммы…");
+            SetStatus(attempt > 1
+                ? "Повторная загрузка телепрограммы (" + attempt + "/" + EpgMaxAttempts + ")…"
+                : "Загрузка телепрограммы…");
+            _lbChannels.Invalidate();
+            bool hadData = _epg != null && !_epg.IsEmpty;
 
             Task.Run(() =>
             {
                 EpgData data = null;
-                try { data = EpgLoader.Load(epgUrl, channels); }
-                catch { }
+                string epgError = null;
+                bool usedStaleCache = false;
+                try { data = EpgLoader.Load(epgUrl, channels, out epgError, out usedStaleCache); }
+                catch (Exception ex) { epgError = ex.Message; }
                 if (this.IsDisposed || request != _epgRequest) return;
                 try
                 {
                     this.BeginInvoke(new Action(() =>
                     {
-                        if (request != _epgRequest) return;
+                        if (this.IsDisposed || request != _epgRequest) return;
                         _epgLoading = false;
-                        _epg = data ?? new EpgData();
-                        _lbChannels.Invalidate();
-                        SetStatus(_epg.IsEmpty
-                            ? "Готово. Каналов: " + _allChannels.Count
-                            : "Телепрограмма загружена. Каналов: " + _allChannels.Count);
-
-                        if (!_epg.IsEmpty && _epgTimer == null)
+                        if (data != null && !data.IsEmpty)
                         {
-                            _epgTimer = new Timer { Interval = 30000 };
-                            _epgTimer.Tick += (s, e) => _lbChannels.Invalidate();
-                            _epgTimer.Start();
+                            _epg = data;
+                            _epgError = usedStaleCache ? epgError : null;
                         }
+                        else
+                        {
+                            if (!hadData) _epg = new EpgData();
+                            _epgError = string.IsNullOrEmpty(epgError)
+                                ? "нет данных от сервера EPG"
+                                : epgError;
+                        }
+                        _lbChannels.Invalidate();
+
+                        if (_epg.IsEmpty)
+                        {
+                            SetStatus("Телепрограмма не загружена: " + _epgError +
+                                (attempt < EpgMaxAttempts ? " (повторим автоматически)" : ""));
+                            if (attempt < EpgMaxAttempts)
+                                ScheduleEpgRetry(epgUrl, channels, attempt + 1);
+                        }
+                        else
+                        {
+                            SetStatus(usedStaleCache
+                                ? "Телепрограмма загружена из кэша (сервер EPG недоступен)"
+                                : "Телепрограмма загружена. Каналов: " + _allChannels.Count);
+
+                            if (_epgTimer == null)
+                            {
+                                _epgTimer = new Timer { Interval = 30000 };
+                                _epgTimer.Tick += (s, e) => _lbChannels.Invalidate();
+                                _epgTimer.Start();
+                            }
+                        }
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void ScheduleEpgRetry(string epgUrl, List<Channel> channels, int nextAttempt)
+        {
+            int request = _epgRequest;
+            Task.Run(async () =>
+            {
+                try { await Task.Delay(15000); } catch { }
+                if (this.IsDisposed || request != _epgRequest) return;
+                try
+                {
+                    this.BeginInvoke(new Action(() =>
+                    {
+                        if (this.IsDisposed || request != _epgRequest) return;
+                        if (!_settings.EpgEnabled || string.IsNullOrWhiteSpace(epgUrl)) return;
+                        LoadEpgAsync(epgUrl, channels, nextAttempt);
                     }));
                 }
                 catch { }
@@ -2163,8 +2230,8 @@ namespace IPTVViewer
                     RebuildUi();
                 }
 
-                if (_settings.EpgEnabled && !epgBefore && _epg == null &&
-                    !string.IsNullOrWhiteSpace(_epgUrl) && _allChannels.Count > 0)
+                if (_settings.EpgEnabled && !epgBefore && (_epg == null || _epg.IsEmpty) &&
+                    !_epgLoading && !string.IsNullOrWhiteSpace(_epgUrl) && _allChannels.Count > 0)
                 {
                     LoadEpgAsync(_epgUrl, _allChannels);
                 }

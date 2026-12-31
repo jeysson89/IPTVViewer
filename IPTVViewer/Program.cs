@@ -311,11 +311,15 @@ namespace IPTVViewer
                 sb.AppendLine("epgUrl=" + (playlist.EpgUrl ?? ""));
 
                 var watch = System.Diagnostics.Stopwatch.StartNew();
-                var epg = EpgLoader.Load(playlist.EpgUrl, playlist.Channels);
+                string epgError;
+                bool usedStaleCache;
+                var epg = EpgLoader.Load(playlist.EpgUrl, playlist.Channels, out epgError, out usedStaleCache);
                 watch.Stop();
 
                 sb.AppendLine("elapsedMs=" + watch.ElapsedMilliseconds);
                 sb.AppendLine("empty=" + epg.IsEmpty);
+                sb.AppendLine("usedStaleCache=" + usedStaleCache);
+                sb.AppendLine("epgError=" + (epgError ?? ""));
 
                 int total = 0, withCurrent = 0;
                 foreach (var ch in playlist.Channels)

@@ -120,9 +120,27 @@ namespace IPTVViewer
         /// </summary>
         public static EpgData Load(string url, IList<Channel> channels)
         {
+            string error;
+            bool usedStaleCache;
+            return Load(url, channels, out error, out usedStaleCache);
+        }
+
+        /// <summary>
+        /// Расширенный вариант Load: возвращает текст ошибки загрузки/разбора
+        /// и признак того, что при неудачном обновлении использован старый
+        /// скачанный архив. Ошибки не выбрасываются.
+        /// </summary>
+        public static EpgData Load(string url, IList<Channel> channels,
+            out string error, out bool usedStaleCache)
+        {
+            error = null;
+            usedStaleCache = false;
             var data = new EpgData();
             if (string.IsNullOrWhiteSpace(url) || channels == null || channels.Count == 0)
+            {
+                error = "не указан адрес EPG или список каналов пуст";
                 return data;
+            }
 
             try
             {
@@ -137,26 +155,114 @@ namespace IPTVViewer
                 if (cached != null)
                     return cached;
 
+                bool hasGz = File.Exists(gzPath) && new FileInfo(gzPath).Length > 1024 * 1024;
                 bool needDownload = true;
-                if (File.Exists(gzPath) && new FileInfo(gzPath).Length > 1024 * 1024)
+                if (hasGz)
                 {
                     var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(gzPath);
                     needDownload = age.TotalHours > GzipMaxAgeHours;
                 }
 
+                string downloadError = null;
                 if (needDownload)
-                    Download(url, gzPath);
+                {
+                    try
+                    {
+                        DownloadWithRetry(url, gzPath);
+                        hasGz = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        downloadError = DescribeError(ex);
+                    }
+                }
 
-                data = ParseFile(gzPath, channels);
-                if (!data.IsEmpty)
-                    SaveCache(cachePath, data, signature);
+                if (hasGz && (!needDownload || downloadError == null))
+                {
+                    try
+                    {
+                        data = ParseFile(gzPath, channels);
+                    }
+                    catch (Exception ex)
+                    {
+                        error = "не удалось разобрать архив EPG (" + DescribeError(ex) + ")";
+                        data = new EpgData();
+                    }
+
+                    if (!data.IsEmpty)
+                    {
+                        SaveCache(cachePath, data, signature);
+                        return data;
+                    }
+
+                    if (error == null)
+                        error = "в загруженном архиве EPG нет программ для каналов плейлиста";
+                }
+
+                // Обновить архив не удалось, но остался старый — лучше показать
+                // устаревшую программу, чем не показать ничего.
+                if (needDownload && downloadError != null && hasGz)
+                {
+                    try
+                    {
+                        var stale = ParseFile(gzPath, channels);
+                        if (stale != null && !stale.IsEmpty)
+                        {
+                            usedStaleCache = true;
+                            error = "не удалось обновить EPG (" + downloadError + "), показаны данные из кэша";
+                            return stale;
+                        }
+                    }
+                    catch { }
+                }
+
+                error = downloadError != null
+                    ? "не удалось скачать EPG: " + downloadError
+                    : (error ?? "не удалось загрузить телепрограмму");
             }
-            catch
+            catch (Exception ex)
             {
-                // EPG не критична для просмотра — молча возвращаем пустые данные.
+                // EPG не критична для просмотра — возвращаем пустые данные с описанием ошибки.
+                error = DescribeError(ex);
             }
 
             return data;
+        }
+
+        private static void DownloadWithRetry(string url, string path)
+        {
+            Exception last = null;
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                try
+                {
+                    Download(url, path);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    last = ex;
+                    if (attempt < 2)
+                    {
+                        try { System.Threading.Thread.Sleep(1500); } catch { }
+                    }
+                }
+            }
+            throw last;
+        }
+
+        private static string DescribeError(Exception ex)
+        {
+            if (ex == null) return "неизвестная ошибка";
+            if (ex is WebException web)
+            {
+                if (web.Status == WebExceptionStatus.Timeout)
+                    return "превышено время ожидания";
+                var response = web.Response as HttpWebResponse;
+                if (response != null)
+                    return "HTTP " + (int)response.StatusCode;
+            }
+            return ex.Message;
         }
 
         private static void Download(string url, string path)
